@@ -3,15 +3,19 @@
 
 import argparse
 import asyncio
+import ctypes
 import html
 import importlib
 import importlib.util
 import json
 import os
+import queue
 import random
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -439,9 +443,65 @@ KOKORO_FILES = {
 
 _tts_backend = None
 _tts_current_voice = "luna"
+_tts_current_engine = "edge"
 _tts_reason = ""
 _tts_init_lock = threading.Lock()
 _tts_loading_thread = None
+_edge_ready = False
+
+# Vozes neurais do Edge, mapeadas nos mesmos perfis do chat.
+# O áudio começa a tocar no primeiro chunk (~200 ms), sem esperar o texto todo.
+EDGE_VOICE_STYLE = {
+    # Leticia tem o timbre mais novo do pt-BR sem parecer criança.
+    # Pitch sobe o bastante pra adolescente; rate um pouco mais rápido.
+    "luna": ("pt-BR-LeticiaNeural", "+8%", "+20Hz"),
+    "nina": ("pt-BR-GiovannaNeural", "+12%", "+24Hz"),
+    "bia": ("pt-BR-ManuelaNeural", "+6%", "+14Hz"),
+    "maya": ("pt-BR-ThalitaNeural", "+8%", "+16Hz"),
+    "clara": ("pt-BR-YaraNeural", "+2%", "+6Hz"),
+    "dora": ("pt-BR-LeilaNeural", "+4%", "+8Hz"),
+    "leo": ("pt-BR-NicolauNeural", "+10%", "+16Hz"),
+    "caio": ("pt-BR-AntonioNeural", "+6%", "+8Hz"),
+    "alex": ("pt-BR-DonatoNeural", "+0%", "+0Hz"),
+    "santa": ("pt-BR-HumbertoNeural", "-6%", "-8Hz"),
+}
+
+EDGE_VOICE_FALLBACK = {
+    "luna": "pt-BR-GiovannaNeural",
+    "nina": "pt-BR-LeticiaNeural",
+    "bia": "pt-BR-LeticiaNeural",
+    "maya": "pt-BR-GiovannaNeural",
+    "clara": "pt-BR-ManuelaNeural",
+    "dora": "pt-BR-FranciscaNeural",
+    "leo": "pt-BR-AntonioNeural",
+    "caio": "pt-BR-NicolauNeural",
+    "alex": "pt-BR-AntonioNeural",
+    "santa": "pt-BR-AntonioNeural",
+}
+
+TTS_ENGINES = {
+    "edge": "instantânea — voz neural pt-BR, começa a falar na hora",
+    "system": "voz do sistema — delay zero, funciona offline",
+    "kokoro": "local — mais natural, mas lenta (vários segundos)",
+}
+
+_ENGINE_ALIASES = {
+    "edge": "edge",
+    "instant": "edge",
+    "fast": "edge",
+    "rapido": "edge",
+    "rápido": "edge",
+    "zero": "edge",
+    "0": "edge",
+    "system": "system",
+    "sistema": "system",
+    "sapi": "system",
+    "windows": "system",
+    "kokoro": "kokoro",
+    "local": "kokoro",
+    "quality": "kokoro",
+    "qualidade": "kokoro",
+}
 
 
 def set_voice(name):
@@ -450,12 +510,442 @@ def set_voice(name):
     return _tts_current_voice
 
 
+def set_engine(name):
+    global _tts_current_engine
+    resolved = _ENGINE_ALIASES.get((name or "").strip().lower())
+    if not resolved:
+        return None
+    _tts_current_engine = resolved
+    return resolved
+
+
 def tts_install_help():
+    if _tts_current_engine == "edge":
+        return (
+            "O programa tentou instalar o Edge TTS para falar na hora, "
+            "mas não conseguiu. Verifique a conexão e o Python em uso: "
+            f"{sys.executable}\n"
+        )
     return (
         "O próprio programa tentou instalar o Kokoro e baixar os modelos, "
         "mas não conseguiu. Verifique a conexão, a permissão de escrita e "
         f"o Python em uso: {sys.executable}\n"
     )
+
+
+def _ensure_modules(packages):
+    """Instala no mesmo Python do script só o que faltar. packages: {import: pip}."""
+    missing = []
+    for module_name, package_name in packages.items():
+        try:
+            importlib.import_module(module_name)
+        except Exception:
+            missing.append(package_name)
+
+    if not missing:
+        return
+
+    print(f"  [TTS] Instalando automaticamente: {', '.join(missing)}")
+    print(f"  [TTS] Python: {sys.executable}")
+
+    pip_check = subprocess.run(
+        [sys.executable, "-m", "pip", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if pip_check.returncode != 0:
+        subprocess.run(
+            [sys.executable, "-m", "ensurepip", "--upgrade"],
+            check=True,
+        )
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--disable-pip-version-check",
+            *missing,
+        ],
+        check=True,
+    )
+    importlib.invalidate_caches()
+    for module_name in packages:
+        importlib.import_module(module_name)
+
+
+def _edge_voice_params(voice_name=None):
+    key = voice_name or _tts_current_voice
+    return EDGE_VOICE_STYLE.get(key, EDGE_VOICE_STYLE["luna"])
+
+
+def _split_instant_chunks(text):
+    """Primeira fala bem curta para o áudio começar em ~200 ms."""
+    sentences = re.findall(r".+?(?:\.{3}|[.!?])(?=\s|$)|.+$", text)
+    sentences = [sentence.strip() for sentence in sentences if sentence.strip()]
+    if not sentences:
+        return [text]
+
+    chunks = []
+    first = sentences[0]
+    first_limit = 80
+    if len(first) > first_limit:
+        cut = first.rfind(",", 0, first_limit)
+        if cut < 20:
+            cut = first.rfind(" ", 0, first_limit)
+        if cut >= 20:
+            chunks.append(first[:cut].strip().rstrip(",") + ",")
+            sentences[0] = first[cut:].lstrip(" ,")
+        else:
+            chunks.append(first)
+            sentences = sentences[1:]
+    else:
+        chunks.append(first)
+        sentences = sentences[1:]
+
+    current = ""
+    for sentence in sentences:
+        if not sentence:
+            continue
+        candidate = f"{current} {sentence}".strip()
+        if current and len(candidate) > 180:
+            chunks.append(current)
+            current = sentence
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _play_mp3(path):
+    """Toca um MP3 com o player nativo do Windows. Sem miniaudio."""
+    path = os.path.abspath(path)
+    if os.name == "nt":
+        try:
+            winmm = ctypes.windll.winmm
+            alias = f"gemchat{os.getpid()}{threading.get_ident()}"
+            opened = winmm.mciSendStringW(
+                f'open "{path}" type mpegvideo alias {alias}',
+                None,
+                0,
+                None,
+            )
+            if opened == 0:
+                winmm.mciSendStringW(f"play {alias} wait", None, 0, None)
+                winmm.mciSendStringW(f"close {alias}", None, 0, None)
+                return True
+        except Exception:
+            pass
+
+        escaped = path.replace("'", "''")
+        script = (
+            "Add-Type -AssemblyName PresentationCore\n"
+            "$player = New-Object System.Windows.Media.MediaPlayer\n"
+            f"$player.Open([Uri]::new('{escaped}'))\n"
+            "$player.Play()\n"
+            "$n = 0\n"
+            "while (-not $player.NaturalDuration.HasTimeSpan) {\n"
+            "  Start-Sleep -Milliseconds 20\n"
+            "  $n++\n"
+            "  if ($n -gt 250) { break }\n"
+            "}\n"
+            "if ($player.NaturalDuration.HasTimeSpan) {\n"
+            "  Start-Sleep -Milliseconds ([int]$player.NaturalDuration.TimeSpan.TotalMilliseconds)\n"
+            "}\n"
+            "$player.Close()\n"
+        )
+        try:
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-STA",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    script,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if completed.returncode == 0:
+                return True
+        except Exception:
+            pass
+
+    for command in (
+        ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", path],
+        ["mpv", "--no-video", "--really-quiet", path],
+        ["afplay", path],
+        ["mpg123", "-q", path],
+    ):
+        if not shutil.which(command[0]):
+            continue
+        try:
+            subprocess.run(
+                command,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _humanize_edge_text(text):
+    """Deixa o neural soar conversa, não locução.
+
+    O Edge não aceita SSML custom (express-as, break, role). A pausa
+    enorme no ! e na vírgula vem da pontuação teatral. Aqui a gente
+    amansa isso sem mudar o texto que aparece no chat.
+    """
+    text = text or ""
+    # ! no neural vira respiração longa. Ponto mantém energia sem o buraco.
+    text = re.sub(r"!+", ".", text)
+    # Reticências viram pausa curta.
+    text = re.sub(r"\.{3,}", ",", text)
+    # Interrogação empilhada vira uma só, pra não arrastar o tom.
+    text = re.sub(r"\?{2,}", "?", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s+([,.?;:])", r"\1", text)
+    text = re.sub(r"([,;:]){2,}", r"\1", text)
+    return text.strip()
+
+
+def _edge_synth_file(text, voice, rate, pitch):
+    import edge_tts
+
+    text = _humanize_edge_text(text)
+    handle, path = tempfile.mkstemp(suffix=".mp3")
+    os.close(handle)
+    try:
+        edge_tts.Communicate(
+            text,
+            voice,
+            rate=rate,
+            pitch=pitch,
+            volume="+0%",
+        ).save_sync(path)
+        return path
+    except Exception:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+
+
+def _speak_edge_sentences(text, voice, rate, pitch):
+    """Gera o próximo trecho enquanto o atual toca, sem cortar em vírgula."""
+    chunks = _split_instant_chunks(text)
+    ready = queue.Queue(maxsize=3)
+    errors = []
+
+    def produce():
+        try:
+            for chunk in chunks:
+                ready.put(_edge_synth_file(chunk, voice, rate, pitch))
+        except Exception as error:
+            errors.append(error)
+        finally:
+            ready.put(None)
+
+    threading.Thread(target=produce, name="edge-sentences", daemon=True).start()
+
+    played = False
+    while True:
+        path = ready.get()
+        if path is None:
+            break
+        try:
+            played = _play_mp3(path) or played
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    if errors and not played:
+        raise errors[0]
+    return played
+
+
+def speak_instant(text):
+    """TTS de delay perto de zero. Não usa Kokoro."""
+    global _tts_reason
+
+    try:
+        _ensure_modules({"edge_tts": "edge-tts", "num2words": "num2words"})
+    except Exception as error:
+        _tts_reason = f"não deu para instalar o Edge TTS: {error}"
+        print(f"  [TTS instantâneo indisponível] {_tts_reason}")
+        print(tts_install_help())
+        return speak_system(text)
+
+    voice, rate, pitch = _edge_voice_params()
+    voices_to_try = [voice]
+    fallback = EDGE_VOICE_FALLBACK.get(_tts_current_voice)
+    if fallback and fallback not in voices_to_try:
+        voices_to_try.append(fallback)
+    if "pt-BR-FranciscaNeural" not in voices_to_try:
+        voices_to_try.append("pt-BR-FranciscaNeural")
+
+    last_error = None
+    for candidate in voices_to_try:
+        try:
+            return _speak_edge_sentences(text, candidate, rate, pitch)
+        except Exception as error:
+            last_error = error
+            continue
+
+    print(f"  [edge falhou] {last_error}")
+    return speak_system(text)
+
+
+def speak_system(text):
+    """Delay zero offline: SAPI no Windows, say no macOS, espeak no Linux."""
+    want_female = _tts_current_voice not in ("leo", "caio", "alex", "santa")
+
+    if os.name == "nt":
+        text_path = None
+        script_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                suffix=".txt",
+                delete=False,
+                encoding="utf-8",
+            ) as text_file:
+                text_file.write(text)
+                text_path = text_file.name
+
+            gender = "Female" if want_female else "Male"
+            escaped = text_path.replace("'", "''")
+            script = (
+                "Add-Type -AssemblyName System.Speech\n"
+                "$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer\n"
+                "$synth.Rate = 2\n"
+                f"$want = [System.Speech.Synthesis.VoiceGender]::{gender}\n"
+                "$picked = $false\n"
+                "foreach ($voice in $synth.GetInstalledVoices()) {\n"
+                "  $info = $voice.VoiceInfo\n"
+                "  if ($info.Culture.Name -eq 'pt-BR' -and $info.Gender -eq $want) {\n"
+                "    $synth.SelectVoice($info.Name); $picked = $true; break\n"
+                "  }\n"
+                "}\n"
+                "if (-not $picked) {\n"
+                "  foreach ($voice in $synth.GetInstalledVoices()) {\n"
+                "    $info = $voice.VoiceInfo\n"
+                "    if ($info.Culture.Name -eq 'pt-BR') {\n"
+                "      $synth.SelectVoice($info.Name); break\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                f"$synth.Speak([System.IO.File]::ReadAllText('{escaped}'))\n"
+            )
+            with tempfile.NamedTemporaryFile(
+                "w",
+                suffix=".ps1",
+                delete=False,
+                encoding="utf-8",
+            ) as script_file:
+                script_file.write(script)
+                script_path = script_file.name
+
+            completed = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-STA",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script_path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return completed.returncode == 0
+        except Exception as error:
+            print(f"  [TTS sistema] {error}")
+            return False
+        finally:
+            for path in (text_path, script_path):
+                if path:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+
+    if sys.platform == "darwin":
+        voices = (
+            ["Luciana", "Joana", "Fernanda"]
+            if want_female
+            else ["Luciana", "Felipe"]
+        )
+        for voice in voices:
+            try:
+                completed = subprocess.run(
+                    ["say", "-v", voice, text],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if completed.returncode == 0:
+                    return True
+            except Exception:
+                continue
+        try:
+            return subprocess.run(["say", text], check=False).returncode == 0
+        except Exception:
+            return False
+
+    for command in (
+        ["espeak-ng", "-v", "pt-br", "-s", "170", text],
+        ["espeak", "-v", "pt-br", "-s", "170", text],
+        ["spd-say", "-l", "pt-BR", text],
+    ):
+        if not shutil.which(command[0]):
+            continue
+        try:
+            return subprocess.run(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+        except Exception:
+            continue
+
+    print("  [TTS sistema indisponível neste computador]")
+    return False
+
+
+def _init_edge():
+    global _edge_ready, _tts_reason
+    with _tts_init_lock:
+        if _edge_ready:
+            return True
+        try:
+            _ensure_modules({"edge_tts": "edge-tts", "num2words": "num2words"})
+            import edge_tts
+
+            # Aquece TLS/DNS para a primeira fala já sair instantânea.
+            try:
+                asyncio.run(edge_tts.list_voices())
+            except Exception:
+                pass
+            _edge_ready = True
+            _tts_reason = ""
+            print("  [TTS pronto: edge, delay perto de zero]")
+            return True
+        except Exception as error:
+            _tts_reason = str(error)
+            print(f"  [TTS edge indisponível] {_tts_reason}")
+            return False
 
 
 def _selected_model():
@@ -725,6 +1215,14 @@ def _init_backend():
 
 
 def _tts_needs_first_setup():
+    if _tts_current_engine == "system":
+        return False
+    if _tts_current_engine != "kokoro":
+        try:
+            return importlib.util.find_spec("edge_tts") is None
+        except (ImportError, ValueError):
+            return True
+
     modules = ("kokoro_onnx", "sounddevice", "soundfile", "num2words")
     try:
         if any(importlib.util.find_spec(name) is None for name in modules):
@@ -740,18 +1238,33 @@ def _tts_needs_first_setup():
 
 
 def preload_tts():
-    """Carrega o Kokoro em segundo plano quando ele já está instalado."""
+    """Prepara o motor atual. Kokoro só entra se for escolhido."""
     global _tts_loading_thread
 
-    if _tts_backend is not None:
+    if _tts_current_engine == "system":
+        return
+    if _tts_current_engine == "kokoro":
+        if _tts_backend is not None:
+            return
+        if _tts_loading_thread is not None and _tts_loading_thread.is_alive():
+            return
+        print("  [TTS carregando o Kokoro em segundo plano...]")
+        _tts_loading_thread = threading.Thread(
+            target=_init_backend,
+            name="kokoro-preload",
+            daemon=True,
+        )
+        _tts_loading_thread.start()
+        return
+
+    if _edge_ready:
         return
     if _tts_loading_thread is not None and _tts_loading_thread.is_alive():
         return
-
-    print("  [TTS carregando o modelo em segundo plano...]")
+    print("  [TTS aquecendo o motor instantâneo...]")
     _tts_loading_thread = threading.Thread(
-        target=_init_backend,
-        name="kokoro-preload",
+        target=_init_edge,
+        name="edge-preload",
         daemon=True,
     )
     _tts_loading_thread.start()
@@ -1059,31 +1572,21 @@ async def _speak_onnx_stream(kokoro, text, voice, speed):
     return played
 
 
-def speak(text):
+def speak_kokoro(text):
     global _tts_backend
-
-    text = _prepare_tts_text(text)
-    if not text:
-        return False
 
     if _tts_backend is None:
         _tts_backend = _init_backend()
 
     if _tts_backend is None:
-        print("  [TTS indisponível]")
-        print(
-            "  Motivo: "
-            + (_tts_reason or "não foi possível iniciar nenhum backend.")
-        )
-        print(tts_install_help())
-        return False
+        print("  [Kokoro indisponível, caindo no motor instantâneo]")
+        return speak_instant(text)
 
     voice_spec, _ = TTS_VOICES.get(
         _tts_current_voice,
         TTS_VOICES["luna"],
     )
     try:
-        # Mais lenta e estável, sem ficar excessivamente arrastada.
         speed = float(os.environ.get("KOKORO_SPEED", "0.92"))
         speed = min(2.0, max(0.5, speed))
     except ValueError:
@@ -1098,7 +1601,6 @@ def speak(text):
                     _speak_onnx_stream(kokoro, text, voice_style, speed)
                 )
 
-            # Compatibilidade com versões antigas do kokoro-onnx.
             samples, rate = kokoro.create(
                 text,
                 voice=voice_style,
@@ -1122,8 +1624,21 @@ def speak(text):
                 played = _play_numpy(audio, 24000) or played
         return played
     except Exception as error:
-        print(f"  [erro TTS] {error}")
+        print(f"  [erro Kokoro] {error}")
+        return speak_instant(text)
+
+
+def speak(text):
+    """Fala o texto. Padrão: Edge instantâneo. Kokoro só se /engine kokoro."""
+    text = _prepare_tts_text(text)
+    if not text:
         return False
+
+    if _tts_current_engine == "system":
+        return speak_system(text)
+    if _tts_current_engine == "kokoro":
+        return speak_kokoro(text)
+    return speak_instant(text)
 
 
 def clear_screen():
@@ -1143,11 +1658,21 @@ def chat_loop(cfg):
         save_config(cfg)
     voice = set_voice(cfg.get("tts_voice", "luna"))
 
-    # Na primeira execução, conclui a instalação antes de mostrar o prompt.
-    # Nas próximas, apenas carrega o modelo em segundo plano.
+    # Motor padrão passou a ser o Edge instantâneo. Kokoro só entra
+    # se o usuário pedir com /engine kokoro.
+    if cfg.get("tts_engine_version", 0) < 1:
+        if not cfg.get("tts_engine"):
+            cfg["tts_engine"] = "edge"
+        cfg["tts_engine_version"] = 1
+        save_config(cfg)
+    engine = set_engine(cfg.get("tts_engine", "edge")) or set_engine("edge")
+
     if _tts_needs_first_setup():
-        print("[TTS] Preparando a primeira execução automaticamente...")
-        _init_backend()
+        print("[TTS] Preparando o motor instantâneo...")
+        if engine == "kokoro":
+            _init_backend()
+        else:
+            _init_edge()
     else:
         preload_tts()
 
@@ -1155,13 +1680,17 @@ def chat_loop(cfg):
     snlm0e, fsid, build_label = fetch_token(cookies)
     print("ok\n")
 
-    print("/tts  /voice  /clear  /new  /config  /quit\n")
+    print("/tts  /voice  /engine  /clear  /new  /config  /quit\n")
     voice_label = TTS_VOICES.get(voice, (None, "desconhecida"))[1]
-    tts_status = f"ON ({voice}: {voice_label})" if tts_on else "OFF"
-    print(
-        f"TTS: {tts_status} "
-        "(use /tts para alternar, /voice para trocar a voz)\n"
+    engine_label = TTS_ENGINES.get(engine, engine)
+    tts_status = (
+        f"ON | motor: {engine} | voz: {voice} ({voice_label})"
+        if tts_on
+        else "OFF"
     )
+    print(f"TTS: {tts_status}")
+    print(f"Motor: {engine_label}")
+    print("(/tts liga/desliga, /voice troca a voz, /engine troca o motor)\n")
 
     conv_id = ""
     resp_id = ""
@@ -1192,6 +1721,33 @@ def chat_loop(cfg):
             print(f"[TTS {'ligado' if tts_on else 'desligado'}]\n")
             if tts_on:
                 preload_tts()
+            continue
+
+        if command == "/engine" or command.startswith("/engine "):
+            wanted = command[7:].strip()
+            print("Motores disponíveis:")
+            for key, label in TTS_ENGINES.items():
+                marker = "  [atual]" if key == engine else ""
+                print(f"  {key:<8} - {label}{marker}")
+            if not wanted:
+                wanted = input(
+                    "Digite edge, system ou kokoro: "
+                ).strip().lower()
+            chosen = set_engine(wanted)
+            if chosen:
+                engine = chosen
+                cfg["tts_engine"] = engine
+                save_config(cfg)
+                print(f"[Motor: {engine} - {TTS_ENGINES[engine]}]")
+                if engine == "kokoro":
+                    preload_tts()
+                elif engine == "edge":
+                    preload_tts()
+                if tts_on:
+                    speak("Pronto. Agora eu falo com esse motor.")
+                print()
+            else:
+                print("[motor não alterado]\n")
             continue
 
         if command == "/voice":
@@ -1227,7 +1783,7 @@ def chat_loop(cfg):
         if command == "/clear":
             clear_screen()
             print(
-                "Gemini chat  /tts  /voice  /new (nova conversa)  "
+                "Gemini chat  /tts  /voice  /engine  /new (nova conversa)  "
                 "/config  /quit\n"
             )
             continue
@@ -1235,16 +1791,21 @@ def chat_loop(cfg):
         if command == "/config":
             previous_tts = cfg.get("tts", False)
             previous_voice = cfg.get("tts_voice", "luna")
+            previous_engine = cfg.get("tts_engine", "edge")
             previous_profiles = cfg.get("voice_profiles_version", 2)
+            previous_engine_version = cfg.get("tts_engine_version", 1)
             cfg = setup()
             cfg["tts"] = previous_tts
             cfg["tts_voice"] = previous_voice
+            cfg["tts_engine"] = previous_engine
             cfg["voice_profiles_version"] = previous_profiles
+            cfg["tts_engine_version"] = previous_engine_version
             save_config(cfg)
 
             cookies = cfg["cookies"]
             tts_on = cfg.get("tts", False)
             voice = set_voice(cfg.get("tts_voice", "luna"))
+            engine = set_engine(cfg.get("tts_engine", "edge")) or set_engine("edge")
 
             print("Reconectando...", end=" ", flush=True)
             snlm0e, fsid, build_label = fetch_token(cookies)
@@ -1315,11 +1876,27 @@ def main():
         action="store_true",
         help="falar a resposta (modo -m); no chat interativo use /tts",
     )
+    parser.add_argument(
+        "--engine",
+        default=None,
+        help="motor de voz: edge (instantâneo, padrão), system ou kokoro",
+    )
     args = parser.parse_args()
 
     cfg = load_config()
     if args.config or not cfg.get("cookies"):
         cfg = setup()
+
+    if args.engine:
+        chosen = set_engine(args.engine)
+        if chosen:
+            cfg["tts_engine"] = chosen
+            save_config(cfg)
+        else:
+            print(f"Motor inválido: {args.engine}. Use edge, system ou kokoro.")
+            sys.exit(2)
+    else:
+        set_engine(cfg.get("tts_engine", "edge"))
 
     if args.message:
         set_voice(cfg.get("tts_voice", "luna"))
